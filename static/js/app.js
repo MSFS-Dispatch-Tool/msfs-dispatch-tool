@@ -2142,7 +2142,6 @@ function canPlan(flight, i) {
 function planPaneHtml(flight, i) {
   const leg = flight.legs[i], st = flight.leg_state[i];
   const callsign = flight.callsigns ? flight.callsigns[i] : '';
-  const info = simbriefApiLegs[simbriefApiKey(flight, i)], api = !!(info && info.available);
   const legRows = [
     sheetRow('FLIGHT', `${escText(leg.flight_number)}${callsign ? ' &middot; ' + escText(callsign) : ''} &middot; ${leg.departure_info.icao} &rarr; ${leg.arrival_info.icao}`),
     sheetRow('AIRCRAFT', escText(leg.aircraft_type || 'N/A')),
@@ -2171,7 +2170,7 @@ function planPaneHtml(flight, i) {
       <section class="sheet"><h4 class="sheet-h"><span class="plan-step">3</span>OFP OPTIONS</h4>
         <div id="sbOfp-${i}"><div class="sheet-row plan-row"><span class="sheet-k">OPTIONS</span><span class="sheet-v plan-note">LOADING&hellip;</span></div></div>
       </section>
-      <p class="plan-note plan-send" id="sbSendNote-${i}">${api ? 'OFP GENERATED ON SIMBRIEF WITH THESE SETTINGS. ROUTE, FUEL, WEIGHTS AND NOTAMS LOAD INTO BRIEFING' : ''}</p>
+      <p class="plan-note plan-send" id="sbSendNote-${i}">${simbriefSendNote(flight, i)}</p>
       ${current}${waiting}
     </div>`;
   return form + sheetSection('THIS LEG', legRows);
@@ -2182,7 +2181,7 @@ function planPaneHtml(flight, i) {
 function nextAction(flight, i) {
   const st = flight.leg_state[i], stage = legStage(flight, i);
   if (stage === 'waiting' || stage === 'done') return null;
-  const info = simbriefApiLegs[simbriefApiKey(flight, i)], api = !!(info && info.available);
+  const api = simbriefGeneratesHere(flight, i);
   if (recapTab === 'plan' && canPlan(flight, i)) {
     if (st.simbrief === 'sent' && !api) return { left: [`<button class="ghost" type="button" onclick="sendToSimbrief(${i})">OPEN SIMBRIEF AGAIN</button>`], label: 'FETCH OFP NOW', run: `fetchOfp(${i})` };
     return { left: [], label: api ? (st.ofp ? 'GENERATE NEW OFP' : 'GENERATE OFP') : 'OPEN SIMBRIEF', run: `sendToSimbrief(${i})`, id: `sbSendBtn-${i}` };
@@ -3067,6 +3066,8 @@ function simbriefLegOptions(flight, index, staticId) {
   if (rwy && rwy.arr) options.arr_rwy = rwy.arr.rwy;
   const plan = planOptions[simbriefApiKey(flight, index)];
   if (plan && plan.altn) options.altn = plan.altn;
+  const sb = simbriefApiLegs[simbriefApiKey(flight, index)];
+  if (sb && sb.available && sb.selected) options.airframe = sb.selected;
   const ofp = (plan && plan.ofp) || ofpDefaults;
   if (ofp) {
     options.units = ofp.units;
@@ -3098,6 +3099,23 @@ async function doPrepareLeg(index) {
 // chosen saved airframe and the OFP comes straight back. Anything else, or
 // any refusal, opens simbrief.com as before. ----
 const simbriefApiLegs = {};   // per leg: {available, type, airframes, selected} from /simbrief/airframes
+// Whether GENERATE makes the plan here, through SimBrief's API. The API
+// plans in LIDO only (it takes no OFP layout), so a leg whose airline has
+// its own layout is planned on simbrief.com, with the same settings and
+// airframe; the OFP comes back here on its own.
+function simbriefGeneratesHere(flight, index) {
+  const info = simbriefApiLegs[simbriefApiKey(flight, index)];
+  const plan = planOptions[simbriefApiKey(flight, index)];
+  return !!(info && info.available) && (!plan || !plan.layout || plan.layout === 'LIDO');
+}
+function simbriefSendNote(flight, index) {
+  const info = simbriefApiLegs[simbriefApiKey(flight, index)];
+  if (!info || !info.available) return '';
+  const plan = planOptions[simbriefApiKey(flight, index)];
+  return simbriefGeneratesHere(flight, index)
+    ? 'OFP GENERATED ON SIMBRIEF WITH THESE SETTINGS. ROUTE, FUEL, WEIGHTS AND NOTAMS LOAD INTO BRIEFING'
+    : `${escText(plan.layout)} LAYOUT: GENERATE ON SIMBRIEF.COM, WHICH OPENS WITH THESE SETTINGS. OFP LOADS HERE ON GENERATION`;
+}
 function simbriefApiKey(flight, index) { return flight.legs.map(l => l.flight_number).join(',') + ':' + index; }
 
 async function loadSimbriefAirframes(flight, index) {
@@ -3124,7 +3142,7 @@ function paintSimbriefAirframes(flight, index) {
     `<option value="${escText(a.id)}"${a.id === info.selected ? ' selected' : ''}>${escText(a.name)} &middot; ${escText(a.reg)}${a.comments ? ` (${escText(a.comments)})` : ''}</option>`));
   el.innerHTML = `<span class="sheet-k">AIRFRAME</span><span class="sheet-v"><select id="sbAirframeSel-${index}" aria-label="Airframe" onchange="chooseSimbriefAirframe(${index}, this.value)">${options.join('')}</select></span>`;
   const note = document.getElementById('sbSendNote-' + index);
-  if (note) note.textContent = 'OFP GENERATED ON SIMBRIEF WITH THESE SETTINGS. ROUTE, FUEL, WEIGHTS AND NOTAMS LOAD INTO BRIEFING';
+  if (note) note.textContent = simbriefSendNote(flight, index);
   paintNextBar();
 }
 
@@ -3208,6 +3226,9 @@ async function loadPlanOptions(flight, index) {
     }
   }
   paintPlanOptions(flight, index);
+  const note = document.getElementById('sbSendNote-' + index);
+  if (note) note.textContent = simbriefSendNote(flight, index);
+  paintNextBar();
 }
 function paintPlanOptions(flight, index) {
   const p = planOptions[simbriefApiKey(flight, index)]; if (!p) return;
@@ -3295,7 +3316,7 @@ async function sendToSimbrief(index) {
   const flight = loadActiveFlight(); if (!flight) return;
   const info = simbriefApiLegs[simbriefApiKey(flight, index)];
   // (simbrief.com opens in a new tab, which has to happen straight after the click)
-  if (!info || !info.available) return prepareLeg(index);
+  if (!simbriefGeneratesHere(flight, index)) return prepareLeg(index);
   const rwy = runwayInfo[simbriefApiKey(flight, index)];
   if (rwy && rwy.source && rwy.source !== 'none') await loadRunways(flight, index, rwy.source);
   const button = document.querySelector(`[data-id="sbSendBtn-${index}"]`);
