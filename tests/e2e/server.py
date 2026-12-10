@@ -232,7 +232,6 @@ def scenario_simbrief():
         frame = next((a for a in SIMBRIEF_AIRFRAMES if a["airframe_internal_id"] == params["type"]), None)
         ofp["origin"]["icao_code"], ofp["destination"]["icao_code"] = params["orig"], params["dest"]
         ofp["params"]["static_id"] = params.get("static_id", "")
-        ofp["params"]["ofp_layout"] = params.get("ofp_layout", "LIDO")         # the API's default layout
         ofp["aircraft"]["icao_code"] = frame["airframe_icao"] if frame else params["type"]
         ofp["aircraft"]["reg"] = frame["airframe_registration"] if frame else "N320SB"
         return ofp
@@ -240,9 +239,14 @@ def scenario_simbrief():
     app.app.add_url_rule("/__simbrief/last", "fake_simbrief_last", lambda: flask.jsonify(seen["last"]))
 
     def refuse():
-        seen["refuse"] = len(app.SIMBRIEF_LAYOUT_FIELDS) + 1 + len(app.SIMBRIEF_OPTIONAL_PARAMS)
+        seen["refuse"] = 1 + len(app.SIMBRIEF_OPTIONAL_PARAMS)
         return flask.jsonify({"ok": True})
     app.app.add_url_rule("/__simbrief/refuse", "fake_simbrief_refuse", refuse, methods=["POST"])
+
+    def airline_layouts():
+        simbrief_api._layouts["codes"] = {"LIDO", "EZY"}
+        return flask.jsonify({"ok": True})
+    app.app.add_url_rule("/__simbrief/layouts", "fake_simbrief_layouts", airline_layouts, methods=["POST"])
 
 
 def scenario_mel():
@@ -328,8 +332,9 @@ def main():
     patch_navigraph(args.port)
     patch_sayintentions()
     patch_atis()
-    # SimBrief's OFP layouts as if read from its list
-    simbrief_api._layouts.update({"at": float("inf"), "codes": {"LIDO", "EZY"}})
+    # SimBrief's OFP layouts as if read from its list: LIDO only, until
+    # POST /__simbrief/layouts adds easyJet's
+    simbrief_api._layouts.update({"at": float("inf"), "codes": {"LIDO"}})
     SCENARIOS[args.scenario]()
     app.app.run(port=args.port, debug=False)
 

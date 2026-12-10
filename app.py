@@ -1980,6 +1980,10 @@ def simbrief_redirect_url():
     params, error = _simbrief_dispatch_params(request.args)
     if error:
         return error
+    # A pilot's saved airframe goes in by its Internal ID instead of the type
+    airframe = request.args.get("airframe", default="", type=str).strip()
+    if AIRFRAME_ID_RE.match(airframe):
+        params["type"] = airframe
     return jsonify({"url": "https://www.simbrief.com/system/dispatch.php?" + urlencode(params)})
 
 
@@ -1997,9 +2001,9 @@ def _simbrief_dispatch_params(args):
     whichever A320-family type the route specifies (falling back to a
     default type when it doesn't - see fleet_entry_for's docstring).
     Registration is deliberately left unset: on simbrief.com SimBrief
-    fills it from whichever airframe profile the pilot has set as default;
-    through the API the pilot's chosen saved airframe replaces the type
-    (/simbrief/generate). Either way the registration used is read back
+    fills it from whichever airframe profile the pilot has set as default,
+    unless the pilot chose one of their saved airframes, which replaces the
+    type (/simbrief/redirect-url, /simbrief/generate). Either way the registration used is read back
     from the OFP (see /simbrief/ofp's `registration` field). acdata (individual payload/performance overrides) and
     cargo are still left out: cargo's expected units aren't confirmed
     from public docs, and acdata is airframe minutiae that belongs to
@@ -2982,12 +2986,13 @@ def simbrief_generate():
                              args.get("aircraft_type", default="", type=str).strip())
     if airframe:
         params["type"] = airframe
-    # The airline's OFP layout: the API neither applies the layout set in
-    # the pilot's SimBrief account nor takes "planformat" (INTERNAL_ERROR,
-    # Nov 2026), so it goes in as _simbrief_generate_in_layout works out
-    layout = params.pop("planformat", None)
+    # The API takes no OFP layout: "planformat" makes it fail (INTERNAL_ERROR)
+    # and "ofp_layout" or "layout" are ignored (Nov 2026); its plans come in
+    # LIDO whatever the pilot's SimBrief account is set to. A leg in another
+    # layout is planned on simbrief.com instead (sendToSimbrief).
+    params.pop("planformat", None)
     try:
-        data, dropped, layout_missed = _simbrief_generate_in_layout(navigraph_access_token(user_id), params, layout)
+        data, dropped = _simbrief_generate_with_retries(navigraph_access_token(user_id), params)
     except (navigraph.NavigraphError, simbrief_api.SimBriefError) as exc:
         navigraph.log.warning("SimBrief plan generation failed: %s", exc)
         return jsonify({"error": str(exc), "fallback": True}), 502
@@ -3004,60 +3009,9 @@ def simbrief_generate():
     with _simbrief_lock:
         _simbrief_api_cache[user_id] = (time.monotonic(), data)
     answer = {**ofp_summary(data), "source": "api"}
-    warnings = []
-    if layout_missed:
-        warnings.append(f"OFP IN {layout_missed} LAYOUT: SIMBRIEF'S API DID NOT APPLY {layout}")
     if dropped:
-        warnings.append(f"SIMBRIEF DID NOT ACCEPT THE {' AND '.join(dropped)}. OFP GENERATED WITHOUT THEM")
-    if warnings:
-        answer["warning"] = ". ".join(warnings)
+        answer["warning"] = f"SIMBRIEF DID NOT ACCEPT THE {' AND '.join(dropped)}. OFP GENERATED WITHOUT THEM"
     return jsonify(answer)
-
-
-# How SimBrief's API takes an OFP layout isn't documented, and the
-# classic "planformat" makes it fail. The plans it returns name their
-# layout "ofp_layout", so that is tried first, then "layout"; each plan
-# that comes back is checked for the layout asked for. The first field
-# that works is used from then on; one refused or ignored is not tried
-# again while the app runs. LIDO is the API's own default: nothing to send.
-SIMBRIEF_LAYOUT_FIELDS = ("ofp_layout", "layout")
-_simbrief_layout_field = {"good": None, "bad": set()}
-
-
-def _ofp_layout(data):
-    p = data.get("params") if isinstance(data, dict) else None
-    return str((p if isinstance(p, dict) else {}).get("ofp_layout") or "").upper()
-
-
-def _simbrief_generate_in_layout(token, params, layout):
-    """(OFP, the groups of settings left out, the layout the OFP came in
-    when it isn't the one asked for, or "")."""
-    known = _simbrief_layout_field
-    if layout and layout != simbrief_api.DEFAULT_LAYOUT:
-        fields = [known["good"]] if known["good"] else [f for f in SIMBRIEF_LAYOUT_FIELDS if f not in known["bad"]]
-        ignored = None
-        for field in fields:
-            try:
-                data = simbrief_api.generate(token, {**params, field: layout})
-            except simbrief_api.SimBriefError as exc:
-                if exc.reconnect or exc.status is None:
-                    raise
-                navigraph.log.warning("SimBrief refused the OFP layout as %s: %s", field, exc)
-                known["good"] = None
-                known["bad"].add(field)
-                continue
-            if _ofp_layout(data) == layout:
-                known["good"] = field
-                return data, [], ""
-            navigraph.log.warning("SimBrief ignored the OFP layout as %s: plan in %s", field, _ofp_layout(data))
-            known["good"] = None
-            known["bad"].add(field)
-            ignored = data
-        if ignored is not None:
-            return ignored, [], _ofp_layout(ignored) or "SIMBRIEF'S"
-    data, dropped = _simbrief_generate_with_retries(token, params)
-    applied = _ofp_layout(data)
-    return data, dropped, applied if layout and applied and applied != layout else ""
 
 
 # Plan settings SimBrief's API may refuse (it answers INTERNAL_ERROR to

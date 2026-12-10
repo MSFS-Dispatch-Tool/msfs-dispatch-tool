@@ -23,7 +23,12 @@ async def main():
         page.on("dialog", lambda d: (alerts.append(d.message), asyncio.ensure_future(d.accept())))
         popups = []
         page.on("popup", lambda pop: popups.append(pop))
-        await page.route("**/simbrief/redirect-url*", lambda r: r.fulfill(status=200, content_type="application/json", body='{"url": "about:blank"}'))
+        links = []
+
+        async def simbrief_link(route):
+            links.append(route.request.url)
+            await route.fulfill(status=200, content_type="application/json", body='{"url": "about:blank"}')
+        await page.route("**/simbrief/redirect-url*", simbrief_link)
 
         # Signed in with Navigraph (the fake one)
         await page.goto(BASE + "/app"); await page.wait_for_timeout(1200)
@@ -80,7 +85,7 @@ async def main():
         check("OFP options start in KG with flight maps on and stepclimbs off",
               await page.eval_on_selector("input[name=sbUnits-0]:checked", "r => r.value") == "KGS"
               and await page.is_checked("[data-opt=maps]") and not await page.is_checked("[data-opt=stepclimbs]")
-              and "RUNWAY ANALYSIS" in ofp and "FIR NOTAMS" in ofp and "LAYOUT\nEZY" in ofp, ofp)
+              and "RUNWAY ANALYSIS" in ofp and "FIR NOTAMS" in ofp and "LAYOUT\nLIDO" in ofp, ofp)
         await page.select_option("#sbAltnSel-0", "EGPF")
         await page.check("[data-opt=stepclimbs]")
         check("SAVE AS DEFAULT is offered once an option differs from the defaults", await page.is_enabled("#sbOfpSaveBtn-0"))
@@ -98,8 +103,8 @@ async def main():
               sent["type"] == info["selected"] and sent["orig"] == leg["departure_info"]["icao"]
               and sent["dest"] == leg["arrival_info"]["icao"] and sent["static_id"] == state["simbrief_static_id"], sent)
         check("the ATIS runway goes into the plan, none where there's no ATIS", sent.get("origrwy") == "08R" and "destrwy" not in sent, sent)
-        check("the chosen alternate, easyJet's layout and the OFP options go into the plan",
-              sent.get("altn") == "EGPF" and sent.get("ofp_layout") == "EZY" and "planformat" not in sent and sent.get("units") == "KGS"
+        check("the chosen alternate and the OFP options go into the plan, and no layout",
+              sent.get("altn") == "EGPF" and "planformat" not in sent and sent.get("units") == "KGS"
               and sent.get("maps") == "detail" and str(sent.get("stepclimbs")) == "1" and str(sent.get("notams")) == "1", sent)
         check("the departure time goes inside the date", sent["date"].endswith(" - " + leg["eobt"][:5]) and "deph" not in sent,
               (sent["date"], leg["eobt"]))
@@ -128,6 +133,19 @@ async def main():
         await page.evaluate("fetch('/simbrief/plan-options', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({options: {stepclimbs: false}})})")   # back to the defaults
         check("a refusal says why and opens SimBrief instead",
               alerts and "INVALID AIRCRAFT TYPE" in alerts[-1] and "OPENING SIMBRIEF" in alerts[-1] and len(popups) == 1, alerts)
+
+        # An airline with its own OFP layout: the API plans in LIDO only, so the
+        # leg is planned on simbrief.com, with the chosen airframe
+        urllib.request.urlopen(urllib.request.Request(BASE + "/__simbrief/layouts", method="POST"))
+        await page.evaluate("Object.keys(planOptions).forEach(k => delete planOptions[k]);"
+                            "simbriefApiLegs[simbriefApiKey(loadActiveFlight(), 0)].selected = '900_2'; renderRecap(loadActiveFlight())")
+        await page.wait_for_function("(document.getElementById('sbSendNote-0') || {}).textContent?.startsWith('EZY LAYOUT')")
+        check("an EZY leg says it is generated on simbrief.com, the airframe picker stays",
+              "LAYOUT\nEZY" in await page.inner_text("#sbOfp-0") and await page.locator("#sbAirframeSel-0").count() == 1
+              and "GENERATE ON SIMBRIEF.COM" in await page.text_content("#sbSendNote-0"))
+        await page.click("text=OPEN SIMBRIEF AGAIN"); await page.wait_for_timeout(800)
+        check("it opens simbrief.com with the chosen airframe, not the API",
+              len(popups) == 2 and "airframe=900_2" in links[-1] and "altn=" in links[-1], links[-1:])
         check.done(page)
         await browser.close()
 asyncio.run(main())
